@@ -7,7 +7,7 @@
 <p>
   <a href="https://resqvanta-ai.vercel.app"><strong>🌐 Live Website</strong></a> ·
   <a href="https://resqvanta-ai.vercel.app/globe-poc"><strong>🛰️ Free 3D Satellite POC</strong></a> ·
-  <a href="https://github.com/harshitraj0073-star/RESQVANTA"><strong>📦 Source Code</strong></a>
+  <a href="https://github.com/harshitraj0073-star/RESQVANTA-2.0"><strong>📦 Source Code</strong></a>
 </p>
 
 <p>
@@ -61,8 +61,8 @@ flowchart LR
 ## 🚀 Run Locally
 
 ```bash
-git clone https://github.com/harshitraj0073-star/RESQVANTA.git
-cd RESQVANTA
+git clone https://github.com/harshitraj0073-star/RESQVANTA-2.0.git
+cd RESQVANTA-2.0
 npm install
 cp .env.example .env.local   # add your GEMINI_API_KEY
 npm run dev
