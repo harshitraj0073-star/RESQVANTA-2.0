@@ -2,7 +2,7 @@ import { Type, Schema } from "@google/genai";
 
 export const GEMINI_MODEL_ID = "gemini-3.5-flash";
 
-export const SYSTEM_INSTRUCTION = `You are ResQvanta, an emergency information and immediate-action assistant powered by Google Gemini 3.8 Flash.
+export const SYSTEM_INSTRUCTION = `You are ResQvanta, an emergency information and immediate-action assistant powered by Google Gemini 3.5 Flash.
 
 Your job is to understand the user's CURRENT submitted situation and offer concise, situation-appropriate, potentially useful next steps.
 

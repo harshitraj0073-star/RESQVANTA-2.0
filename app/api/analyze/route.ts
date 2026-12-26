@@ -110,35 +110,41 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // Attempt primary fast model (gemini-3.5-flash) with fallback to gemini-3.5-flash-lite
+    // Helper with per-model timeout so a stalled primary model fails over fast
+    const callWithTimeout = async (model: string, ms: number) => {
+      const t0 = Date.now();
+      const timeoutPromise = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error(`${model} timed out after ${ms}ms`)), ms)
+      );
+      const res = await Promise.race([
+        ai.models.generateContent({
+          model,
+          contents: [{ role: "user", parts }],
+          config: {
+            systemInstruction: SYSTEM_INSTRUCTION,
+            responseMimeType: "application/json",
+            responseSchema: TRIAGE_RESPONSE_SCHEMA,
+            temperature: 0.1,
+          },
+        }),
+        timeoutPromise,
+      ]);
+      console.info(`[analyze] ${model} succeeded in ${Date.now() - t0}ms`);
+      return res;
+    };
+
+    // Attempt primary fast model (8s cap) with fallback to gemini-3.5-flash-lite (9s cap)
     let responseText: string | null = null;
     let modelUsed = PRIMARY_MODEL;
 
     try {
-      const resp = await ai.models.generateContent({
-        model: PRIMARY_MODEL,
-        contents: [{ role: "user", parts }],
-        config: {
-          systemInstruction: SYSTEM_INSTRUCTION,
-          responseMimeType: "application/json",
-          responseSchema: TRIAGE_RESPONSE_SCHEMA,
-          temperature: 0.1,
-        },
-      });
+      const resp = await callWithTimeout(PRIMARY_MODEL, 8000);
       responseText = resp.text || null;
     } catch (primaryErr) {
-      console.warn("Primary model spike, falling back to gemini-3.5-flash-lite...", primaryErr);
+      const reason = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+      console.error(`[analyze] Primary ${PRIMARY_MODEL} failed -> falling back to ${FALLBACK_MODEL}:`, reason);
       modelUsed = FALLBACK_MODEL;
-      const respFallback = await ai.models.generateContent({
-        model: FALLBACK_MODEL,
-        contents: [{ role: "user", parts }],
-        config: {
-          systemInstruction: SYSTEM_INSTRUCTION,
-          responseMimeType: "application/json",
-          responseSchema: TRIAGE_RESPONSE_SCHEMA,
-          temperature: 0.1,
-        },
-      });
+      const respFallback = await callWithTimeout(FALLBACK_MODEL, 9000);
       responseText = respFallback.text || null;
     }
 

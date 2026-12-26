@@ -1,26 +1,12 @@
 "use client";
 
-import React, { useRef, useMemo, useEffect } from "react";
+import React, { useMemo, useRef, useEffect } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
-import { ContactShadows, Line } from "@react-three/drei";
 import * as THREE from "three";
 import { SeverityLevel } from "@/types/triage";
 import { UIStrings } from "@/lib/translations";
-import {
-  HIGH_FIDELITY_CONTINENTS,
-  GLOBAL_EMERGENCY_HUBS,
-  EMERGENCY_ARC_PAIRS,
-} from "@/lib/earthContinents";
-import {
-  GROUNDED_CITIES,
-  resolveTargetCity,
-  getSurfaceOrientation,
-  latLonToSphereVector3,
-  latLonToCameraEuler,
-} from "@/lib/geospatial";
-import { CORE_HOTSPOTS } from "./HolographicCore";
 
-interface PhotorealisticEarthSceneProps {
+export interface PhotorealisticEarthSceneProps {
   status: "IDLE" | "SCANNING" | SeverityLevel;
   viewMode: "hero" | "workspace" | "radar";
   theme: "light" | "dark";
@@ -29,722 +15,416 @@ interface PhotorealisticEarthSceneProps {
   t: UIStrings;
   gpsCoords?: string | null;
   flyoverStage?: "space" | "country" | "city";
+  scrollProgressRef?: React.RefObject<number>;
+  focusLatLng?: { lat: number; lng: number } | null;
+  diveActive?: boolean;
 }
 
-const EARTH_RADIUS = 1.38;
+const EARTH_RADIUS = 1.72;
+const DEFAULT_LAT = 20.59; // India center
+const DEFAULT_LNG = 78.96;
 
-// Fast deterministic 2D fractal noise for realistic satellite terrain, clouds & coastlines
-function hash2D(ix: number, iy: number): number {
-  let n = ix * 374761393 + iy * 668265263;
-  n = (n ^ (n >> 13)) * 1274126177;
-  return ((n ^ (n >> 16)) >>> 0) / 4294967295;
+function latLonToVec3(latDeg: number, lonDeg: number, radius = EARTH_RADIUS): THREE.Vector3 {
+  const phi = THREE.MathUtils.degToRad(90 - latDeg);
+  const theta = THREE.MathUtils.degToRad(lonDeg + 180);
+  return new THREE.Vector3(
+    -radius * Math.sin(phi) * Math.cos(theta),
+    radius * Math.cos(phi),
+    radius * Math.sin(phi) * Math.sin(theta)
+  );
 }
 
-function valueNoise2D(x: number, y: number): number {
-  const ix = Math.floor(x);
-  const iy = Math.floor(y);
-  const fx = x - ix;
-  const fy = y - iy;
-  const ux = fx * fx * (3 - 2 * fx);
-  const uy = fy * fy * (3 - 2 * fy);
-  const a = hash2D(ix, iy);
-  const b = hash2D(ix + 1, iy);
-  const c = hash2D(ix, iy + 1);
-  const d = hash2D(ix + 1, iy + 1);
-  return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
-}
+const HUBS = [
+  { lat: 25.2, lon: 55.27 },
+  { lat: 51.51, lon: -0.13 },
+  { lat: 50.11, lon: 8.68 },
+  { lat: 1.35, lon: 103.82 },
+  { lat: 35.68, lon: 139.65 },
+  { lat: -1.29, lon: 36.82 },
+  { lat: -33.87, lon: 151.21 },
+];
 
-function fbm(x: number, y: number, octaves = 5): number {
-  let val = 0;
-  let amp = 0.5;
-  let freq = 1;
-  for (let i = 0; i < octaves; i++) {
-    val += amp * valueNoise2D(x * freq, y * freq);
-    freq *= 2.03;
-    amp *= 0.5;
+// Camera beats along normalized scroll progress [0..1]
+const CAMERA_BEATS = [
+  { p: 0.0, pos: new THREE.Vector3(-2.1, 1.05, 4.35), target: new THREE.Vector3(-0.6, 0.15, 0) },
+  { p: 0.28, pos: new THREE.Vector3(-1.1, 1.45, 5.45), target: new THREE.Vector3(-0.2, 0.0, 0) },
+  { p: 0.56, pos: new THREE.Vector3(0.32, 0.95, 3.35), target: new THREE.Vector3(0.25, 0.45, 0.8) },
+  { p: 0.82, pos: new THREE.Vector3(-0.75, 1.25, 4.9), target: new THREE.Vector3(0.0, 0.05, 0) },
+  { p: 1.0, pos: new THREE.Vector3(1.15, 0.92, 5.25), target: new THREE.Vector3(0.1, -0.08, 0) },
+];
+
+function lerpBeats(p: number) {
+  const c = THREE.MathUtils.clamp(p, 0, 1);
+  let a = CAMERA_BEATS[0];
+  let b = CAMERA_BEATS[CAMERA_BEATS.length - 1];
+  for (let i = 0; i < CAMERA_BEATS.length - 1; i++) {
+    if (c >= CAMERA_BEATS[i].p && c <= CAMERA_BEATS[i + 1].p) {
+      a = CAMERA_BEATS[i];
+      b = CAMERA_BEATS[i + 1];
+      break;
+    }
   }
-  return val;
+  const span = Math.max(0.0001, b.p - a.p);
+  const t = THREE.MathUtils.smoothstep((c - a.p) / span, 0, 1);
+  return {
+    pos: new THREE.Vector3().lerpVectors(a.pos, b.pos, t),
+    target: new THREE.Vector3().lerpVectors(a.target, b.target, t),
+  };
 }
 
 /**
- * Generates an authentic NASA Blue Marble satellite texture with organic fractal terrain,
- * realistic bathymetry, snow-capped Himalayas, Thar/Sahara desert sands, lush rainforests,
- * and dynamic atmospheric cloud wisps — with zero artificial cartoon outlines.
+ * Optional Phase 2 slot for curated CC0 .glb hero props (e.g. satellite / smartphone).
+ * Mount via useGLTF when props are added to public/models/.
  */
-function createPhotorealisticBlueMarbleTextures(isLight: boolean): {
-  colorMap: THREE.CanvasTexture;
-  roughnessMap: THREE.CanvasTexture;
-  bumpMap: THREE.CanvasTexture;
-  cloudsMap: THREE.CanvasTexture;
-} {
-  if (typeof document === "undefined") {
-    const dummy = new THREE.CanvasTexture({} as HTMLCanvasElement);
-    return {
-      colorMap: dummy,
-      roughnessMap: dummy,
-      bumpMap: dummy,
-      cloudsMap: dummy,
-    };
-  }
-
-  const width = 512;
-  const height = 256;
-
-  // 1. Rasterize Base Continent Mask on offscreen canvas with organic edge feathering
-  const maskCanvas = document.createElement("canvas");
-  maskCanvas.width = width;
-  maskCanvas.height = height;
-  const mCtx = maskCanvas.getContext("2d")!;
-  mCtx.fillStyle = "#000000";
-  mCtx.fillRect(0, 0, width, height);
-
-  const toXY = (lon: number, lat: number): [number, number] => [
-    ((lon + 180) / 360) * width,
-    ((90 - lat) / 180) * height,
-  ];
-
-  mCtx.save();
-  mCtx.fillStyle = "#ffffff";
-  for (const poly of HIGH_FIDELITY_CONTINENTS) {
-    if (poly.length < 3) continue;
-    mCtx.beginPath();
-    const [sx, sy] = toXY(poly[0][0], poly[0][1]);
-    mCtx.moveTo(sx, sy);
-    for (let i = 1; i < poly.length; i++) {
-      const [px, py] = toXY(poly[i][0], poly[i][1]);
-      mCtx.lineTo(px, py);
-    }
-    mCtx.closePath();
-    mCtx.fill();
-  }
-  mCtx.restore();
-
-  const maskData = mCtx.getImageData(0, 0, width, height).data;
-
-  // Prepare output canvases
-  const colorCanvas = document.createElement("canvas");
-  colorCanvas.width = width;
-  colorCanvas.height = height;
-  const ctx = colorCanvas.getContext("2d")!;
-  const colorImg = ctx.createImageData(width, height);
-  const cData = colorImg.data;
-
-  const roughCanvas = document.createElement("canvas");
-  roughCanvas.width = width;
-  roughCanvas.height = height;
-  const rCtx = roughCanvas.getContext("2d")!;
-  const roughImg = rCtx.createImageData(width, height);
-  const rData = roughImg.data;
-
-  const bumpCanvas = document.createElement("canvas");
-  bumpCanvas.width = width;
-  bumpCanvas.height = height;
-  const bCtx = bumpCanvas.getContext("2d")!;
-  const bumpImg = bCtx.createImageData(width, height);
-  const bData = bumpImg.data;
-
-  const cloudsCanvas = document.createElement("canvas");
-  cloudsCanvas.width = width;
-  cloudsCanvas.height = height;
-  const clCtx = cloudsCanvas.getContext("2d")!;
-  const cloudsImg = clCtx.createImageData(width, height);
-  const clData = cloudsImg.data;
-
-  // Pixel-level satellite shader synthesis
-  for (let y = 0; y < height; y++) {
-    const lat = 90 - (y / height) * 180; // +90 (North) to -90 (South)
-    const absLat = Math.abs(lat);
-    const ny = y / height;
-
-    for (let x = 0; x < width; x++) {
-      const lon = (x / width) * 360 - 180; // -180 to +180
-      const nx = x / width;
-      const idx = (y * width + x) * 4;
-
-      // Multi-scale fractal terrain noise
-      const n1 = fbm(nx * 14, ny * 7, 5);
-      const n2 = fbm(nx * 36 + 5.2, ny * 18 + 1.7, 4);
-      const coastNoise = (n1 - 0.5) * 0.34 + (n2 - 0.5) * 0.14;
-
-      const baseMask = maskData[idx] / 255;
-      const landFactor = baseMask + coastNoise * (baseMask > 0.05 && baseMask < 0.95 ? 1.15 : 0.15);
-
-      if (landFactor > 0.46) {
-        // ==================== TERRESTRIAL SATELLITE BIOMES ====================
-        const elevation = Math.min(1, Math.max(0, (landFactor - 0.46) * 1.8 + (n2 - 0.45) * 0.6));
-
-        // Base vegetation green (Rich satellite forest / plains)
-        let r = 42;
-        let g = 86;
-        let b = 45;
-
-        // Arid Desert Belts (Sahara, Arabian, Thar, Australian Outback, Gobi)
-        const isDesertBelt =
-          (lat > 12 && lat < 33 && lon > -18 && lon < 76) || // Sahara + Arabia + Thar
-          (lat > 34 && lat < 46 && lon > 55 && lon < 108) || // Central Asia / Gobi
-          (lat < -18 && lat > -32 && lon > 114 && lon < 142); // Australia Outback
-
-        if (isDesertBelt && n1 > 0.38) {
-          const desertMix = Math.min(1, (n1 - 0.35) * 2.1);
-          const sandR = 186 + (n2 - 0.5) * 35;
-          const sandG = 154 + (n2 - 0.5) * 28;
-          const sandB = 104 + (n2 - 0.5) * 20;
-          r = r * (1 - desertMix) + sandR * desertMix;
-          g = g * (1 - desertMix) + sandG * desertMix;
-          b = b * (1 - desertMix) + sandB * desertMix;
-        }
-
-        // Lush Tropical & Indo-Gangetic / Western Ghats Canopy
-        if (absLat < 24 && !isDesertBelt) {
-          r = 32 + n2 * 22;
-          g = 78 + n1 * 28;
-          b = 34 + n2 * 16;
-        }
-
-        // High Mountain Chains (Himalayas / Tibetan Plateau / Andes / Rockies)
-        const isHimalayas =
-          lat > 26 && lat < 38 && lon > 72 && lon < 102 && n1 > 0.42;
-        if (isHimalayas || elevation > 0.78) {
-          const snowMix = isHimalayas
-            ? Math.min(1, (n1 - 0.4) * 2.2)
-            : Math.min(1, (elevation - 0.75) * 3.0);
-          r = r * (1 - snowMix) + 238 * snowMix;
-          g = g * (1 - snowMix) + 243 * snowMix;
-          b = b * (1 - snowMix) + 248 * snowMix;
-        }
-
-        // Polar Ice Caps (Arctic & Antarctica)
-        if (absLat > 66 + (n1 - 0.5) * 8) {
-          const iceMix = Math.min(1, (absLat - 64) / 10);
-          r = r * (1 - iceMix) + 242 * iceMix;
-          g = g * (1 - iceMix) + 247 * iceMix;
-          b = b * (1 - iceMix) + 252 * iceMix;
-        }
-
-        cData[idx] = Math.min(255, Math.max(0, r));
-        cData[idx + 1] = Math.min(255, Math.max(0, g));
-        cData[idx + 2] = Math.min(255, Math.max(0, b));
-        cData[idx + 3] = 255;
-
-        // Land is matte (high roughness ~215)
-        rData[idx] = 215;
-        rData[idx + 1] = 215;
-        rData[idx + 2] = 215;
-        rData[idx + 3] = 255;
-
-        // Topographic Bump height
-        const bumpVal = Math.min(255, Math.floor(128 + elevation * 120));
-        bData[idx] = bumpVal;
-        bData[idx + 1] = bumpVal;
-        bData[idx + 2] = bumpVal;
-        bData[idx + 3] = 255;
-      } else {
-        // ==================== BATHYMETRIC SATELLITE OCEANS ====================
-        const coastalShelf = Math.max(0, (landFactor - 0.22) / 0.24);
-        const depthNoise = (n1 - 0.5) * 14;
-
-        const baseOceanR = isLight ? 10 : 7;
-        const baseOceanG = isLight ? 38 : 28;
-        const baseOceanB = isLight ? 78 : 62;
-
-        // Shallow turquoise continental shelf (Maldives, Konkan, Caribbean, etc.)
-        const r = baseOceanR + coastalShelf * 18 + depthNoise * 0.4;
-        const g = baseOceanG + coastalShelf * 62 + depthNoise * 0.8;
-        const b = baseOceanB + coastalShelf * 75 + depthNoise * 1.1;
-
-        cData[idx] = Math.min(255, Math.max(0, r));
-        cData[idx + 1] = Math.min(255, Math.max(0, g));
-        cData[idx + 2] = Math.min(255, Math.max(0, b));
-        cData[idx + 3] = 255;
-
-        // Ocean has glossy specular reflection (low roughness ~42)
-        rData[idx] = 42;
-        rData[idx + 1] = 42;
-        rData[idx + 2] = 42;
-        rData[idx + 3] = 255;
-
-        // Flat sea level bump
-        bData[idx] = 110;
-        bData[idx + 1] = 110;
-        bData[idx + 2] = 110;
-        bData[idx + 3] = 255;
-      }
-
-      // ==================== DYNAMIC WEATHER CLOUD LAYER ====================
-      const cNoise = fbm(nx * 9 + Math.sin(ny * 6) * 0.35, ny * 6, 5);
-      const cloudDensity = Math.max(0, (cNoise - 0.52) * 2.6);
-      clData[idx] = 255;
-      clData[idx + 1] = 255;
-      clData[idx + 2] = 255;
-      clData[idx + 3] = Math.min(210, Math.floor(cloudDensity * 225));
-    }
-  }
-
-  ctx.putImageData(colorImg, 0, 0);
-  rCtx.putImageData(roughImg, 0, 0);
-  bCtx.putImageData(bumpImg, 0, 0);
-  clCtx.putImageData(cloudsImg, 0, 0);
-
-  const colorMap = new THREE.CanvasTexture(colorCanvas);
-  colorMap.wrapS = THREE.RepeatWrapping;
-  colorMap.wrapT = THREE.ClampToEdgeWrapping;
-  colorMap.anisotropy = 8;
-  colorMap.needsUpdate = true;
-
-  const roughnessMap = new THREE.CanvasTexture(roughCanvas);
-  roughnessMap.wrapS = THREE.RepeatWrapping;
-  roughnessMap.wrapT = THREE.ClampToEdgeWrapping;
-  roughnessMap.needsUpdate = true;
-
-  const bumpMap = new THREE.CanvasTexture(bumpCanvas);
-  bumpMap.wrapS = THREE.RepeatWrapping;
-  bumpMap.wrapT = THREE.ClampToEdgeWrapping;
-  bumpMap.needsUpdate = true;
-
-  const cloudsMap = new THREE.CanvasTexture(cloudsCanvas);
-  cloudsMap.wrapS = THREE.RepeatWrapping;
-  cloudsMap.wrapT = THREE.ClampToEdgeWrapping;
-  cloudsMap.needsUpdate = true;
-
-  return { colorMap, roughnessMap, bumpMap, cloudsMap };
+function GltfHeroProp() {
+  return null;
 }
 
 export function PhotorealisticEarthScene({
   status,
-  viewMode,
   theme,
-  activeHotspot,
-  onSelectHotspot,
-  gpsCoords,
-  flyoverStage = "city",
+  scrollProgressRef,
+  focusLatLng,
+  diveActive = false,
 }: PhotorealisticEarthSceneProps) {
-  const groupRef = useRef<THREE.Group>(null!);
-  const earthRotationGroupRef = useRef<THREE.Group>(null!);
-  const cloudsMeshRef = useRef<THREE.Mesh>(null!);
-  const signalPulsesRef = useRef<THREE.Group>(null!);
+  const { camera } = useThree();
+  const globeRef = useRef<THREE.Group>(null);
+  const cloudsRef = useRef<THREE.Mesh>(null);
+  const orbit1Ref = useRef<THREE.Mesh>(null);
+  const orbit2Ref = useRef<THREE.Mesh>(null);
+  const starsRef = useRef<THREE.Points>(null);
+  const beaconRef = useRef<THREE.Group>(null);
+  const ring1Ref = useRef<THREE.Mesh>(null);
+  const coreDotRef = useRef<THREE.Mesh>(null);
 
-  // Inertial mouse pointer state (zero React re-renders on cursor movement)
-  const pointerRef = useRef({ x: 0, y: 0, targetX: 0, targetY: 0 });
-  // Orient initial globe longitude so India (78°E) and Indian Ocean face the viewer directly
-  const baseAmbientRotY = useRef(-2.92);
-  const currentTiltX = useRef(0.28);
-  const currentTiltY = useRef(-2.92);
+  const smoothProgressRef = useRef(0);
+  const lookTarget = useMemo(() => new THREE.Vector3(), []);
 
-  const isLight = theme === "light";
-  const { size } = useThree();
-  const aspect = size.width / Math.max(1, size.height);
-
-  // Mathematical Frustum Scaling: Guarantees 3D Earth is 100% visible with zero edge cropping
-  const adaptiveScale = useMemo(() => {
-    if (aspect < 0.65) return Math.min(0.65, Math.max(0.48, aspect * 1.3));
-    if (aspect < 0.95) return 0.76;
-    if (aspect < 1.25) return 0.88;
-    return 1.0;
-  }, [aspect]);
-
-  const adaptiveElevationY = useMemo(() => {
-    if (viewMode === "workspace") return 0.05;
-    if (aspect < 0.65) return 0.18;
-    if (aspect < 0.95) return 0.12;
-    return 0.08;
-  }, [aspect, viewMode]);
-
-  useEffect(() => {
-    const handlePointerMove = (e: PointerEvent) => {
-      const x = (e.clientX / window.innerWidth) * 2 - 1;
-      const y = -(e.clientY / window.innerHeight) * 2 + 1;
-      pointerRef.current.targetX = x;
-      pointerRef.current.targetY = y;
-    };
-    window.addEventListener("pointermove", handlePointerMove, {
-      passive: true,
-    });
-    return () => window.removeEventListener("pointermove", handlePointerMove);
-  }, []);
-
-  // Theme & severity status color for telemetry arcs
-  const themeColor = useMemo(() => {
-    switch (status) {
-      case "SCANNING":
-        return isLight ? "#d97706" : "#f59e0b";
-      case "CRITICAL":
-        return isLight ? "#dc2626" : "#ef4444";
-      case "HIGH":
-        return isLight ? "#d97706" : "#f59e0b";
-      case "MODERATE":
-      case "UNCERTAIN":
-        return isLight ? "#ca8a04" : "#eab308";
-      case "LOW":
-      case "NON_EMERGENCY":
-        return isLight ? "#059669" : "#10b981";
-      case "IDLE":
-      default:
-        return isLight ? "#0284c7" : "#38bdf8";
-    }
-  }, [status, isLight]);
-
-  const sceneOpacityMultiplier =
-    viewMode === "hero" ? 1.0 : viewMode === "workspace" ? 0.34 : 0.95;
-
-  // Photorealistic Blue Marble surface, ocean roughness, topographic bump & cloud maps
-  const { colorMap, roughnessMap, bumpMap, cloudsMap } = useMemo(
-    () => createPhotorealisticBlueMarbleTextures(isLight),
-    [isLight]
+  const targetLat = focusLatLng?.lat ?? DEFAULT_LAT;
+  const targetLng = focusLatLng?.lng ?? DEFAULT_LNG;
+  const targetBaseRotY = useMemo(
+    () => -THREE.MathUtils.degToRad(targetLng + 180) + Math.PI / 2,
+    [targetLng]
   );
 
-  // Compute 3D coordinates for global emergency hubs & elevated Bezier signal arcs
-  const { hubVectors, arcCurves } = useMemo(() => {
-    const vectors = GLOBAL_EMERGENCY_HUBS.map((hub) => ({
-      ...hub,
-      pos: latLonToSphereVector3(hub.lat, hub.lon, EARTH_RADIUS + 0.01),
-    }));
-
-    const curves = EMERGENCY_ARC_PAIRS.map(([idxA, idxB], i) => {
-      const start = vectors[idxA].pos;
-      const end = vectors[idxB].pos;
-      const distance = start.distanceTo(end);
-      const mid = start
-        .clone()
-        .add(end)
-        .multiplyScalar(0.5)
-        .normalize()
-        .multiplyScalar(EARTH_RADIUS + 0.14 + distance * 0.18);
-
-      const curve = new THREE.QuadraticBezierCurve3(start, mid, end);
-      const points = curve.getPoints(36);
-      return {
-        id: `arc-${idxA}-${idxB}`,
-        curve,
-        points,
-        speed: 0.22 + (i % 5) * 0.06,
-        offset: (i * 0.17) % 1,
-        isPrimary: vectors[idxA].isPrimary || vectors[idxB].isPrimary,
-      };
-    });
-
-    return { hubVectors: vectors, arcCurves: curves };
+  const textures = useMemo(() => {
+    const loader = new THREE.TextureLoader();
+    const day = loader.load("/textures/earth_day.jpg");
+    const spec = loader.load("/textures/earth_spec.jpg");
+    const lights = loader.load("/textures/earth_lights.jpg");
+    const clouds = loader.load("/textures/earth_clouds.png");
+    day.colorSpace = THREE.SRGBColorSpace;
+    lights.colorSpace = THREE.SRGBColorSpace;
+    clouds.colorSpace = THREE.SRGBColorSpace;
+    return { day, spec, lights, clouds };
   }, []);
 
-  // Grounded Indian Cities surface markers
-  const targetResolution = useMemo(() => {
-    return resolveTargetCity(gpsCoords);
-  }, [gpsCoords]);
+  useEffect(() => {
+    return () => {
+      textures.day.dispose();
+      textures.spec.dispose();
+      textures.lights.dispose();
+      textures.clouds.dispose();
+    };
+  }, [textures]);
 
-  const indianCityMarkers = useMemo(() => {
-    return GROUNDED_CITIES.map((city) => {
-      const { position, quaternion } = getSurfaceOrientation(
-        city.lat,
-        city.lon,
-        EARTH_RADIUS + 0.008
-      );
-      return {
-        ...city,
-        position,
-        quaternion,
-        isSelected: targetResolution.city.id === city.id,
-      };
-    });
-  }, [targetResolution.city.id]);
+  const sunDir = useMemo(() => new THREE.Vector3(0.85, 0.42, 0.72).normalize(), []);
 
-  const targetRadarRot = useMemo(() => {
-    if (flyoverStage === "country") {
-      return latLonToCameraEuler(22.0, 79.0);
-    }
-    return latLonToCameraEuler(
-      targetResolution.coords.lat,
-      targetResolution.coords.lon
-    );
-  }, [flyoverStage, targetResolution.coords]);
+  const earthMaterial = useMemo(
+    () =>
+      new THREE.ShaderMaterial({
+        uniforms: {
+          uDayMap: { value: textures.day },
+          uSpecMap: { value: textures.spec },
+          uLightsMap: { value: textures.lights },
+          uSunDir: { value: sunDir },
+          uGlowColor: { value: new THREE.Color("#38bdf8") },
+        },
+        vertexShader: /* glsl */ `
+          varying vec2 vUv;
+          varying vec3 vWorldNormal;
+          varying vec3 vWorldPos;
+          void main() {
+            vUv = uv;
+            vec4 worldPos = modelMatrix * vec4(position, 1.0);
+            vWorldPos = worldPos.xyz;
+            vWorldNormal = normalize(mat3(modelMatrix) * normal);
+            gl_Position = projectionMatrix * viewMatrix * worldPos;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform sampler2D uDayMap;
+          uniform sampler2D uSpecMap;
+          uniform sampler2D uLightsMap;
+          uniform vec3 uSunDir;
+          uniform vec3 uGlowColor;
+          varying vec2 vUv;
+          varying vec3 vWorldNormal;
+          varying vec3 vWorldPos;
+          void main() {
+            vec3 N = normalize(vWorldNormal);
+            vec3 V = normalize(cameraPosition - vWorldPos);
+            vec3 L = normalize(uSunDir);
+            float ndl = dot(N, L);
+            float dayMix = smoothstep(-0.18, 0.24, ndl);
+            vec3 dayColor = texture2D(uDayMap, vUv).rgb;
+            float specMask = texture2D(uSpecMap, vUv).r;
+            vec3 nightLights = texture2D(uLightsMap, vUv).rgb;
+            dayColor = pow(dayColor, vec3(1.12)) * (0.28 + 0.92 * max(ndl, 0.0));
+            vec3 H = normalize(L + V);
+            float spec = pow(max(dot(N, H), 0.0), 42.0) * specMask * max(ndl, 0.0) * 0.65;
+            vec3 nightBase = dayColor * 0.14 + vec3(0.012, 0.025, 0.055);
+            vec3 cityGlow = nightLights * vec3(1.08, 0.88, 0.68) * 1.45 * (1.0 - dayMix * 0.85);
+            vec3 color = mix(nightBase, dayColor, dayMix) + cityGlow + vec3(0.55, 0.85, 1.0) * spec;
+            float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.2);
+            color += uGlowColor * fresnel * (0.35 + 0.45 * dayMix);
+            gl_FragColor = vec4(color, 1.0);
+          }
+        `,
+      }),
+    [textures, sunDir]
+  );
 
-  // Subtle globe tilt offset when user selects a hotspot on Hero screen
-  const hotspotTiltOffset = useMemo(() => {
-    if (viewMode === "hero" && activeHotspot) {
-      if (activeHotspot === "multimodal") return { x: 0.06, y: 0.18 };
-      if (activeHotspot === "evidence") return { x: 0.04, y: -0.18 };
-      if (activeHotspot === "bridge") return { x: -0.08, y: 0 };
-    }
-    return { x: 0, y: 0 };
-  }, [viewMode, activeHotspot]);
-
-  useFrame((state, delta) => {
-    const tClock = state.clock.getElapsedTime();
-
-    // Smooth pointer dampening
-    pointerRef.current.x = THREE.MathUtils.damp(
-      pointerRef.current.x,
-      pointerRef.current.targetX,
-      4.5,
-      delta
-    );
-    pointerRef.current.y = THREE.MathUtils.damp(
-      pointerRef.current.y,
-      pointerRef.current.targetY,
-      4.5,
-      delta
-    );
-
-    const rotSpeedMultiplier = status === "SCANNING" ? 2.0 : 0.35;
-
-    // Apply adaptive scale and vertical float to guarantee zero edge cropping
-    if (groupRef.current) {
-      groupRef.current.scale.setScalar(adaptiveScale);
-      groupRef.current.position.y =
-        Math.sin(tClock * 0.65) * 0.03 + adaptiveElevationY;
-    }
-
-    // Rotate Earth & respond to mouse parallax
-    if (earthRotationGroupRef.current) {
-      baseAmbientRotY.current += delta * 0.06 * rotSpeedMultiplier;
-
-      if (viewMode === "radar") {
-        currentTiltX.current = THREE.MathUtils.damp(
-          currentTiltX.current,
-          targetRadarRot[0] + pointerRef.current.y * 0.12,
-          3.8,
-          delta
-        );
-        currentTiltY.current = THREE.MathUtils.damp(
-          currentTiltY.current,
-          targetRadarRot[1] + pointerRef.current.x * 0.16,
-          3.8,
-          delta
-        );
-      } else {
-        currentTiltX.current = THREE.MathUtils.damp(
-          currentTiltX.current,
-          0.28 + hotspotTiltOffset.x - pointerRef.current.y * 0.22,
-          4.0,
-          delta
-        );
-        currentTiltY.current = THREE.MathUtils.damp(
-          currentTiltY.current,
-          baseAmbientRotY.current + hotspotTiltOffset.y + pointerRef.current.x * 0.35,
-          4.0,
-          delta
-        );
-      }
-
-      earthRotationGroupRef.current.rotation.x = currentTiltX.current;
-      earthRotationGroupRef.current.rotation.y = currentTiltY.current;
-    }
-
-    // Subtle independent cloud drift
-    if (cloudsMeshRef.current) {
-      cloudsMeshRef.current.rotation.y += delta * 0.016;
-    }
-
-    // Animate emergency telemetry photons along 3D Bezier arcs
-    if (signalPulsesRef.current) {
-      signalPulsesRef.current.children.forEach((child, idx) => {
-        const arc = arcCurves[idx];
-        if (!arc) return;
-        const progress =
-          (tClock * arc.speed * rotSpeedMultiplier + arc.offset) % 1;
-        const pos = arc.curve.getPointAt(progress);
-        child.position.copy(pos);
-      });
-    }
-  });
-
-  // Calibrated 3D hotspot coordinates around the 1.38-radius globe
-  const calibratedHotspots = useMemo(
-    () => [
-      { ...CORE_HOTSPOTS[0], position: [-1.15, 0.82, 0.55] as [number, number, number] },
-      { ...CORE_HOTSPOTS[1], position: [1.15, 0.68, 0.55] as [number, number, number] },
-      { ...CORE_HOTSPOTS[2], position: [0, -1.18, 0.65] as [number, number, number] },
-    ],
+  // Smooth BackSide Fresnel outer halo (zero thick blue donut cutoff)
+  const atmoMaterial = useMemo(
+    () =>
+      new THREE.ShaderMaterial({
+        uniforms: {
+          uColor: { value: new THREE.Color("#38bdf8") },
+        },
+        vertexShader: /* glsl */ `
+          varying vec3 vNormal;
+          varying vec3 vViewDir;
+          void main() {
+            vec4 worldPos = modelMatrix * vec4(position, 1.0);
+            vNormal = normalize(mat3(modelMatrix) * normal);
+            vViewDir = normalize(cameraPosition - worldPos.xyz);
+            gl_Position = projectionMatrix * viewMatrix * worldPos;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform vec3 uColor;
+          varying vec3 vNormal;
+          varying vec3 vViewDir;
+          void main() {
+            float rim = clamp(dot(-vNormal, vViewDir), 0.0, 1.0);
+            float intensity = pow(rim, 4.5) * 0.72;
+            gl_FragColor = vec4(uColor * intensity, intensity);
+          }
+        `,
+        side: THREE.BackSide,
+        blending: THREE.AdditiveBlending,
+        transparent: true,
+        depthWrite: false,
+      }),
     []
   );
 
+  const arcUniforms = useMemo(
+    () => ({
+      uTime: { value: 0 },
+      uReveal: { value: 0.3 },
+      uColor: { value: new THREE.Color("#22d3ee") },
+    }),
+    []
+  );
+
+  const arcMaterial = useMemo(
+    () =>
+      new THREE.ShaderMaterial({
+        uniforms: arcUniforms,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        vertexShader: /* glsl */ `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform float uTime;
+          uniform float uReveal;
+          uniform vec3 uColor;
+          varying vec2 vUv;
+          void main() {
+            if (vUv.x > uReveal) discard;
+            float pulse = smoothstep(0.0, 0.12, fract(vUv.x * 1.8 - uTime * 0.45)) *
+                          smoothstep(0.32, 0.12, fract(vUv.x * 1.8 - uTime * 0.45));
+            float alpha = clamp(0.22 + pulse * 0.95, 0.0, 1.0) * smoothstep(0.0, 0.08, uReveal);
+            vec3 col = mix(uColor, vec3(1.0), pulse * 0.55);
+            gl_FragColor = vec4(col, alpha);
+          }
+        `,
+      }),
+    [arcUniforms]
+  );
+
+  const hotspotPos = useMemo(
+    () => latLonToVec3(targetLat, targetLng, EARTH_RADIUS * 1.006),
+    [targetLat, targetLng]
+  );
+
+  const hotspotQuat = useMemo(
+    () => new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), hotspotPos.clone().normalize()),
+    [hotspotPos]
+  );
+
+  const arcGeometries = useMemo(() => {
+    const dest = latLonToVec3(targetLat, targetLng, EARTH_RADIUS * 1.005);
+    return HUBS.map((h) => {
+      const start = latLonToVec3(h.lat, h.lon, EARTH_RADIUS * 1.005);
+      const mid = start.clone().add(dest).multiplyScalar(0.5);
+      const dist = start.distanceTo(dest);
+      mid.normalize().multiplyScalar(EARTH_RADIUS + dist * 0.28);
+      const curve = new THREE.QuadraticBezierCurve3(start, mid, dest);
+      return new THREE.TubeGeometry(curve, 44, 0.007, 6, false);
+    });
+  }, [targetLat, targetLng]);
+
+  const starGeo = useMemo(() => {
+    const count = 1200;
+    const pos = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      const r = 14 + Math.random() * 34;
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(2 * Math.random() - 1);
+      pos[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+      pos[i * 3 + 1] = r * Math.sin(phi) * Math.sin(theta);
+      pos[i * 3 + 2] = r * Math.cos(phi);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    return g;
+  }, []);
+
+  const targetStatusColor = useMemo(() => {
+    if (status === "CRITICAL" || status === "HIGH") return new THREE.Color("#ef4444");
+    if (status === "MODERATE" || status === "SCANNING") return new THREE.Color("#f59e0b");
+    if (status === "NON_EMERGENCY" || status === "LOW") return new THREE.Color("#10b981");
+    return new THREE.Color(theme === "light" ? "#0891b2" : "#22d3ee");
+  }, [status, theme]);
+
+  useFrame((state, delta) => {
+    const elapsed = state.clock.getElapsedTime();
+    const rawP = scrollProgressRef?.current ?? 0;
+    smoothProgressRef.current = THREE.MathUtils.lerp(smoothProgressRef.current, rawP, Math.min(1, delta * 6));
+    const p = smoothProgressRef.current;
+
+    const beat = lerpBeats(p);
+    const diveT = THREE.MathUtils.smoothstep(p, 0.78, 0.94);
+    const plungePos = new THREE.Vector3(0.0, 0.25, 1.92);
+    const plungeTarget = new THREE.Vector3(0.0, 0.18, 0.0);
+    const desiredCamPos = diveActive
+      ? new THREE.Vector3(0.0, 0.35, 2.38)
+      : beat.pos.clone().lerp(plungePos, diveT);
+    const desiredTarget = diveActive
+      ? new THREE.Vector3(0.0, 0.25, 0.0)
+      : beat.target.clone().lerp(plungeTarget, diveT);
+    camera.position.lerp(desiredCamPos, Math.min(1, delta * (diveActive ? 3.2 : 5)));
+    lookTarget.lerp(desiredTarget, Math.min(1, delta * (diveActive ? 3.2 : 5)));
+    camera.lookAt(lookTarget);
+
+    if (globeRef.current) {
+      const desiredY = targetBaseRotY + p * 0.65 * (1.0 - diveT * 0.85) + Math.sin(elapsed * 0.12) * 0.03;
+      const desiredX = THREE.MathUtils.degToRad(targetLat * 0.35) * diveT;
+      globeRef.current.rotation.y = THREE.MathUtils.lerp(globeRef.current.rotation.y, desiredY, Math.min(1, delta * 3.5));
+      globeRef.current.rotation.x = THREE.MathUtils.lerp(globeRef.current.rotation.x, desiredX, Math.min(1, delta * 3.5));
+    }
+    if (cloudsRef.current) cloudsRef.current.rotation.y = elapsed * 0.012;
+    if (orbit1Ref.current) orbit1Ref.current.rotation.z = 0.15 + elapsed * 0.025;
+    if (orbit2Ref.current) orbit2Ref.current.rotation.z = 0.25 - elapsed * 0.018;
+    if (starsRef.current) starsRef.current.rotation.y = elapsed * 0.004;
+
+    arcUniforms.uTime.value = elapsed;
+    arcUniforms.uReveal.value = THREE.MathUtils.smoothstep(p, 0.05, 0.42);
+    arcUniforms.uColor.value.lerp(targetStatusColor, Math.min(1, delta * 4));
+
+    if (ring1Ref.current) {
+      const s = 1.0 + ((elapsed * 0.65) % 1.0) * 1.15;
+      ring1Ref.current.scale.setScalar(s);
+      const m = ring1Ref.current.material as THREE.MeshBasicMaterial;
+      m.opacity = Math.max(0, (1.0 - (s - 1.0) / 1.15) * 0.85);
+      m.color.lerp(targetStatusColor, Math.min(1, delta * 4));
+    }
+    if (coreDotRef.current) {
+      (coreDotRef.current.material as THREE.MeshBasicMaterial).color.lerp(
+        targetStatusColor,
+        Math.min(1, delta * 4)
+      );
+    }
+  });
+
   return (
-    <group ref={groupRef}>
-      {/* Studio Key, Fill & Rim Lighting for Authentic 3D Planetary Depth */}
-      <ambientLight intensity={isLight ? 1.25 : 0.75} />
-      <directionalLight
-        position={[5.5, 3.5, 5.0]}
-        intensity={isLight ? 2.2 : 2.5}
-        color="#ffffff"
-      />
-      <directionalLight
-        position={[-5.0, -2.0, -3.5]}
-        intensity={isLight ? 0.5 : 0.6}
-        color="#38bdf8"
-      />
-
-      {/* Realistic Grounded Soft Floating Contact Shadow */}
-      <ContactShadows
-        position={[0, -1.72, 0]}
-        opacity={(isLight ? 0.34 : 0.68) * sceneOpacityMultiplier}
-        scale={6.8}
-        blur={2.5}
-        far={4.0}
-        resolution={512}
-        color="#000000"
-      />
-
-      {/* ==================== 1. PHOTOREALISTIC 3D EARTH SPHERE ==================== */}
-      <group ref={earthRotationGroupRef} rotation={[0.28, -2.92, 0]}>
-        {/* Main Blue Marble Planetary Sphere */}
-        <mesh>
-          <sphereGeometry args={[EARTH_RADIUS, 96, 96]} />
-          <meshStandardMaterial
-            map={colorMap}
-            roughnessMap={roughnessMap}
-            bumpMap={bumpMap}
-            bumpScale={0.018}
-            roughness={0.72}
-            metalness={0.1}
-            transparent
-            opacity={
-              viewMode === "workspace"
-                ? isLight
-                  ? 0.36
-                  : 0.32
-                : 0.99
-            }
-          />
+    <group>
+      <group ref={globeRef}>
+        <mesh material={earthMaterial}>
+          <sphereGeometry args={[EARTH_RADIUS, 96, 64]} />
         </mesh>
 
-        {/* Translucent Swirling Atmospheric Cloud Layer */}
-        <mesh ref={cloudsMeshRef}>
-          <sphereGeometry args={[EARTH_RADIUS * 1.008, 64, 64]} />
-          <meshStandardMaterial
-            map={cloudsMap}
+        <mesh ref={cloudsRef}>
+          <sphereGeometry args={[EARTH_RADIUS * 1.012, 64, 48]} />
+          <meshBasicMaterial
+            map={textures.clouds}
             transparent
-            opacity={0.82 * sceneOpacityMultiplier}
+            opacity={0.28}
+            blending={THREE.AdditiveBlending}
             depthWrite={false}
           />
         </mesh>
 
-        {/* Global & Indian Emergency Hub Beacons */}
-        {hubVectors.map((hub) => (
-          <mesh key={hub.name} position={hub.pos}>
-            <sphereGeometry args={[hub.isPrimary ? 0.022 : 0.014, 12, 12]} />
-            <meshBasicMaterial
-              color={
-                hub.isPrimary
-                  ? isLight
-                    ? "#ea580c"
-                    : "#fbbf24"
-                  : themeColor
-              }
-              transparent
-              opacity={0.9 * sceneOpacityMultiplier}
-            />
+        <mesh>
+          <sphereGeometry args={[EARTH_RADIUS * 1.018, 36, 18]} />
+          <meshBasicMaterial color="#22d3ee" wireframe transparent opacity={0.03} depthWrite={false} />
+        </mesh>
+
+        {arcGeometries.map((geo, idx) => (
+          <mesh key={idx} geometry={geo} material={arcMaterial} />
+        ))}
+
+        <group ref={beaconRef} position={hotspotPos} quaternion={hotspotQuat}>
+          <mesh ref={coreDotRef}>
+            <circleGeometry args={[0.026, 24]} />
+            <meshBasicMaterial color="#ef4444" side={THREE.DoubleSide} />
           </mesh>
-        ))}
-
-        {/* 3D Emergency Signal Arcs Connecting Indian & Global Hubs */}
-        {arcCurves.map((arc) => (
-          <Line
-            key={arc.id}
-            points={arc.points}
-            color={
-              arc.isPrimary
-                ? isLight
-                  ? "#0284c7"
-                  : "#fbbf24"
-                : themeColor
-            }
-            lineWidth={arc.isPrimary ? 1.5 : 1.0}
-            transparent
-            opacity={(arc.isPrimary ? 0.65 : 0.34) * sceneOpacityMultiplier}
-          />
-        ))}
-
-        {/* Animated Signal Photons Traveling Along Emergency Arcs */}
-        <group ref={signalPulsesRef}>
-          {arcCurves.map((arc) => (
-            <mesh key={`pulse-${arc.id}`}>
-              <sphereGeometry args={[0.02, 10, 10]} />
-              <meshBasicMaterial
-                color={isLight ? "#0284c7" : "#fde047"}
-                transparent
-                opacity={0.95 * sceneOpacityMultiplier}
-              />
-            </mesh>
-          ))}
+          <mesh ref={ring1Ref}>
+            <ringGeometry args={[0.052, 0.062, 48]} />
+            <meshBasicMaterial color="#ef4444" transparent opacity={0.85} side={THREE.DoubleSide} depthWrite={false} />
+          </mesh>
+          <mesh>
+            <ringGeometry args={[0.095, 0.102, 48]} />
+            <meshBasicMaterial color="#22d3ee" transparent opacity={0.45} side={THREE.DoubleSide} depthWrite={false} />
+          </mesh>
         </group>
 
-        {/* Grounded Indian City Surface Rings */}
-        {indianCityMarkers.map((city) => (
-          <group
-            key={city.id}
-            position={city.position}
-            quaternion={city.quaternion}
-          >
-            <mesh position={[0, 0, 0.003]}>
-              <ringGeometry
-                args={[
-                  city.isSelected ? 0.024 : 0.015,
-                  city.isSelected ? 0.032 : 0.021,
-                  24,
-                ]}
-              />
-              <meshBasicMaterial
-                color={city.isSelected ? "#ef4444" : "#38bdf8"}
-                side={THREE.DoubleSide}
-                transparent
-                opacity={0.85 * sceneOpacityMultiplier}
-              />
-            </mesh>
-          </group>
-        ))}
+        <GltfHeroProp />
       </group>
 
-      {/* ==================== 2. ATMOSPHERIC RAYLEIGH RIM HALO ==================== */}
-      <mesh>
-        <sphereGeometry args={[EARTH_RADIUS * 1.024, 64, 64]} />
-        <meshBasicMaterial
-          color="#38bdf8"
-          transparent
-          opacity={(isLight ? 0.075 : 0.12) * sceneOpacityMultiplier}
-          side={THREE.BackSide}
-        />
+      {/* Smooth BackSide Fresnel Outer Atmosphere Halo (1.09x radius) */}
+      <mesh material={atmoMaterial}>
+        <sphereGeometry args={[EARTH_RADIUS * 1.09, 64, 48]} />
       </mesh>
 
-      {/* ==================== 3. INTERACTIVE 3D HOTSPOTS (HERO MODE) ==================== */}
-      {viewMode === "hero" && (
-        <group>
-          {calibratedHotspots.map((spot) => {
-            const isSelected = activeHotspot === spot.id;
-            return (
-              <group
-                key={spot.id}
-                position={spot.position}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSelectHotspot(isSelected ? null : spot.id);
-                }}
-                onPointerOver={() => {
-                  if (typeof document !== "undefined") document.body.style.cursor = "pointer";
-                }}
-                onPointerOut={() => {
-                  if (typeof document !== "undefined") document.body.style.cursor = "auto";
-                }}
-              >
-                {/* 3D Glowing Hotspot Core */}
-                <mesh>
-                  <sphereGeometry args={[isSelected ? 0.045 : 0.03, 16, 16]} />
-                  <meshBasicMaterial
-                    color={isSelected ? "#22d3ee" : isLight ? "#0284c7" : "#38bdf8"}
-                  />
-                </mesh>
-                {/* Pulsing Concentric Outer Ring */}
-                <mesh>
-                  <ringGeometry args={[isSelected ? 0.065 : 0.045, isSelected ? 0.082 : 0.058, 32]} />
-                  <meshBasicMaterial
-                    color={isSelected ? "#22d3ee" : "#38bdf8"}
-                    side={THREE.DoubleSide}
-                    transparent
-                    opacity={isSelected ? 0.92 : 0.55}
-                  />
-                </mesh>
-              </group>
-            );
-          })}
-        </group>
-      )}
+      <mesh ref={orbit1Ref} rotation={[Math.PI * 0.42, 0.35, 0.15]}>
+        <torusGeometry args={[EARTH_RADIUS * 1.38, 0.0035, 8, 128]} />
+        <meshBasicMaterial color="#38bdf8" transparent opacity={0.14} depthWrite={false} />
+      </mesh>
+
+      <mesh ref={orbit2Ref} rotation={[Math.PI * 0.55, -0.45, 0.25]}>
+        <torusGeometry args={[EARTH_RADIUS * 1.56, 0.0025, 8, 128]} />
+        <meshBasicMaterial color="#38bdf8" transparent opacity={0.08} depthWrite={false} />
+      </mesh>
+
+      <points ref={starsRef} geometry={starGeo}>
+        <pointsMaterial
+          color={theme === "light" ? "#475569" : "#cbd5e1"}
+          size={0.08}
+          transparent
+          opacity={theme === "light" ? 0.35 : 0.72}
+          depthWrite={false}
+        />
+      </points>
     </group>
   );
 }
